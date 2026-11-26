@@ -1,28 +1,31 @@
-
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.routes.reports import reports_db
+from app.database import (
+    NO_ID,
+    feedback_col,
+    get_incident,
+    insert_doc,
+    next_sequence,
+    save_incident,
+)
 
 router = APIRouter(
     prefix="/api/feedback",
     tags=["Citizen Feedback & Disputes"],
 )
 
-# Prototype storage. Records are cleared when the backend restarts.
-feedback_db = []
-
-
 def now():
     return datetime.now(timezone.utc).isoformat()
 
 
 def find_incident(incident_id: str):
-    for incident in reports_db:
-        if incident.get("incident_id") == incident_id:
-            return incident
+    incident = get_incident(incident_id)
+
+    if incident is not None:
+        return incident
 
     raise HTTPException(
         status_code=404,
@@ -31,9 +34,10 @@ def find_incident(incident_id: str):
 
 
 def find_feedback(feedback_id: str):
-    for item in feedback_db:
-        if item["feedback_id"] == feedback_id:
-            return item
+    item = feedback_col.find_one({"feedback_id": feedback_id}, NO_ID)
+
+    if item is not None:
+        return item
 
     raise HTTPException(
         status_code=404,
@@ -73,6 +77,12 @@ def submit_feedback(
             detail="Outcome must be Satisfied or Disputed.",
         )
 
+    # FIX: "outcome" is lower-case here. The old code compared it with
+    # "Satisfied" / "Disputed" (capital letters), which was never true,
+    # so every feedback was saved as "Awaiting Department Review" and
+    # disputes were never written to the work history.
+    is_dispute = outcome == "disputed"
+
     work_status = str(
         incident.get("work_status")
         or incident.get("status")
@@ -88,15 +98,17 @@ def submit_feedback(
             ),
         )
 
-    # Prevent repeated submissions from creating duplicate records
-    # for the same incident and reporter reference.
     reporter = data.reporter_reference.strip()
 
+    # One feedback per reporter per incident. A reporter may give new
+    # feedback again after the department REOPENED the work.
     existing = next(
         (
-            item for item in feedback_db
-            if item["incident_id"] == incident_id
-            and item["reporter_reference"].lower() == reporter.lower()
+            item for item in feedback_col.find(
+                {"incident_id": incident_id}, NO_ID
+            )
+            if item["reporter_reference"].lower() == reporter.lower()
+            and item["status"] != "Reopened"
         ),
         None,
     )
@@ -110,30 +122,30 @@ def submit_feedback(
             ),
         )
 
-    feedback_id = f"FB-{len(feedback_db) + 1:06d}"
+    feedback_id = f"FB-{next_sequence('feedback'):06d}"
 
     record = {
         "feedback_id": feedback_id,
         "incident_id": incident_id,
-        "outcome": outcome.capitalize(),
+        "outcome": "Disputed" if is_dispute else "Satisfied",
         "rating": data.rating,
         "comment": data.comment.strip(),
         "reporter_reference": reporter,
         "status": (
-            "Submitted"
-            if outcome == "Satisfied"
-            else "Awaiting Department Review"
+            "Awaiting Department Review"
+            if is_dispute
+            else "Submitted"
         ),
         "created_at": now(),
         "review": None,
     }
 
-    feedback_db.append(record)
+    insert_doc(feedback_col, record)
 
     incident.setdefault("feedback_ids", []).append(feedback_id)
     incident["citizen_feedback_status"] = record["status"]
 
-    if outcome == "Disputed":
+    if is_dispute:
         incident.setdefault("work_updates", []).append({
             "status": "Citizen Dispute Raised",
             "progress": incident.get("progress", 100),
@@ -141,12 +153,14 @@ def submit_feedback(
             "timestamp": now(),
         })
 
+    save_incident(incident)
+
     return {
         "success": True,
         "message": (
-            "Feedback recorded successfully."
-            if outcome == "Satisfied"
-            else "Dispute submitted for department review."
+            "Dispute submitted for department review."
+            if is_dispute
+            else "Feedback recorded successfully."
         ),
         "feedback": record,
     }
@@ -156,10 +170,9 @@ def submit_feedback(
 def list_feedback(incident_id: str):
     find_incident(incident_id)
 
-    records = [
-        item for item in feedback_db
-        if item["incident_id"] == incident_id
-    ]
+    records = list(
+        feedback_col.find({"incident_id": incident_id}, NO_ID).sort("created_at", 1)
+    )
 
     return {
         "success": True,
@@ -225,8 +238,6 @@ def review_feedback(
         incident["status"] = "Reopened"
         incident["assignment_status"] = "Reopened"
 
-        # Keep the old completion timestamp as historical information.
-        # Do not erase previous progress or work updates.
         incident.setdefault("work_updates", []).append({
             "status": "Reopened",
             "progress": incident.get("progress", 100),
@@ -246,6 +257,9 @@ def review_feedback(
             ),
             "timestamp": now(),
         })
+
+    feedback_col.replace_one({"feedback_id": feedback_id}, record)
+    save_incident(incident)
 
     return {
         "success": True,

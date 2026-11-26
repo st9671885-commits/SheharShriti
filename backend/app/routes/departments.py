@@ -1,7 +1,6 @@
-
 from fastapi import APIRouter
 
-from app.routes.reports import reports_db
+from app.database import NO_ID, reports_col
 
 
 router = APIRouter(
@@ -17,7 +16,6 @@ router = APIRouter(
 def get_text_value(value, *possible_keys):
     """
     Safely convert a string or dictionary field into text.
-    Supports nested fields used by incident intelligence.
     """
     if isinstance(value, dict):
         for key in possible_keys:
@@ -30,12 +28,8 @@ def get_text_value(value, *possible_keys):
                 if isinstance(nested_value, dict):
                     result = get_text_value(
                         nested_value,
-                        "level",
-                        "severity",
-                        "label",
-                        "name",
-                        "value",
-                        "status",
+                        "level", "severity", "label",
+                        "name", "value", "status",
                     )
                     if result:
                         return result
@@ -49,9 +43,6 @@ def get_text_value(value, *possible_keys):
 
 
 def get_department_code(report):
-    """
-    Read department code safely from an incident.
-    """
     code = report.get("department_code", "")
 
     if isinstance(code, dict):
@@ -66,29 +57,16 @@ def get_department_code(report):
 
 
 def get_report_status(report):
-    """
-    Support both string and dictionary status formats.
-    """
     return get_text_value(
         report.get("status", ""),
-        "status",
-        "label",
-        "name",
-        "value",
+        "status", "label", "name", "value",
     )
 
 
 def get_report_severity(report):
-    """
-    Support string and dictionary severity formats.
-    """
     return get_text_value(
         report.get("severity", ""),
-        "level",
-        "severity",
-        "label",
-        "name",
-        "value",
+        "level", "severity", "label", "name", "value",
     )
 
 
@@ -101,51 +79,39 @@ def get_department_dashboard(department_code: str):
 
     department_code = department_code.strip().upper()
 
-    # -----------------------------------------------------
-    # Get incidents assigned to this department
-    # -----------------------------------------------------
-
     assigned_reports = [
         report
-        for report in reports_db
+        for report in reports_col.find(
+            {"department_code": department_code}, NO_ID
+        ).sort("created_at", 1)
         if get_department_code(report) == department_code
     ]
-
-    # -----------------------------------------------------
-    # Calculate statistics
-    # -----------------------------------------------------
 
     total_incidents = len(assigned_reports)
 
     high_priority = sum(
-        1
-        for report in assigned_reports
+        1 for report in assigned_reports
         if get_report_severity(report) == "high"
     )
 
     new_incidents = sum(
-        1
-        for report in assigned_reports
+        1 for report in assigned_reports
         if get_report_status(report) == "reported"
     )
 
+    # FIX: "reopened" incidents are active work again, so they are
+    # counted here (before they were missing from every statistic).
     active_incidents = sum(
-        1
-        for report in assigned_reports
+        1 for report in assigned_reports
         if get_report_status(report)
-        in ["assigned", "in progress", "working"]
+        in ["assigned", "accepted", "in progress", "working", "reopened"]
     )
 
     resolved_incidents = sum(
-        1
-        for report in assigned_reports
+        1 for report in assigned_reports
         if get_report_status(report)
         in ["resolved", "completed", "work completed"]
     )
-
-    # -----------------------------------------------------
-    # Return dashboard
-    # -----------------------------------------------------
 
     return {
         "success": True,

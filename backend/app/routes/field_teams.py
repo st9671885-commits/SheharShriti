@@ -1,16 +1,19 @@
-
 from datetime import datetime, timezone
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from app.routes.reports import reports_db
+from app.database import NO_ID, get_incident, reports_col, save_incident
 
 router = APIRouter(
     prefix="/api/field-teams",
     tags=["Field Teams"],
 )
 
+# FIX: teams now exist for EVERY department the routing engine can
+# choose. Before, incidents routed to DRAIN, TRANSIT, EV or GENERAL
+# could never be assigned because no team existed for them.
 FIELD_TEAMS = {
     "ROAD-TEAM-01": {
         "code": "ROAD-TEAM-01",
@@ -36,12 +39,59 @@ FIELD_TEAMS = {
         "department_code": "WATER",
         "department": "Water Supply Department",
     },
-        "ELEC-TEAM-01": {
+    "ELEC-TEAM-01": {
         "code": "ELEC-TEAM-01",
         "name": "Street Lighting Maintenance Team 01",
         "department_code": "ELEC",
         "department": "Electrical & Street Lighting Department",
     },
+    "DRAIN-TEAM-01": {
+        "code": "DRAIN-TEAM-01",
+        "name": "Drainage Maintenance Team 01",
+        "department_code": "DRAIN",
+        "department": "Drainage & Sewerage Department",
+    },
+    "TRANSIT-TEAM-01": {
+        "code": "TRANSIT-TEAM-01",
+        "name": "Public Transport Response Team 01",
+        "department_code": "TRANSIT",
+        "department": "Public Transport Department",
+    },
+    "EV-TEAM-01": {
+        "code": "EV-TEAM-01",
+        "name": "EV Infrastructure Team 01",
+        "department_code": "EV",
+        "department": "EV & Urban Mobility Infrastructure Department",
+    },
+    "GENERAL-TEAM-01": {
+        "code": "GENERAL-TEAM-01",
+        "name": "General Services Team 01",
+        "department_code": "GENERAL",
+        "department": "Civic Infrastructure & General Services Department",
+    },
+}
+
+CATEGORY_CODES = {
+    "road": "ROAD",
+    "streetlight": "ELEC",
+    "waste": "WASTE",
+    "drainage": "DRAIN",
+    "water": "WATER",
+    "public-transport": "TRANSIT",
+    "ev-charging": "EV",
+}
+
+# Words accepted for the status field (case/spacing/underscore tolerant).
+STATUS_ALIASES = {
+    "accepted": "Accepted",
+    "accept": "Accepted",
+    "in progress": "In Progress",
+    "inprogress": "In Progress",
+    "started": "In Progress",
+    "working": "In Progress",
+    "completed": "Completed",
+    "complete": "Completed",
+    "done": "Completed",
 }
 
 
@@ -50,9 +100,10 @@ def now():
 
 
 def find_incident(incident_id):
-    for report in reports_db:
-        if report.get("incident_id") == incident_id:
-            return report
+    report = get_incident(incident_id)
+
+    if report is not None:
+        return report
 
     raise HTTPException(
         status_code=404,
@@ -66,12 +117,16 @@ class Assignment(BaseModel):
 
 
 class WorkUpdate(BaseModel):
+    # FIX: this model used to reject (HTTP 422) any progress outside
+    # 0-100, any decimal progress, or a note over 1000 characters.
+    # Now the values are accepted and cleaned up instead.
     status: str
-    progress: int = Field(default=0, ge=0, le=100)
-    note: str = Field(default="", max_length=1000)
+    progress: Optional[float] = 0
+    note: Optional[str] = ""
 
 
 @router.get("/")
+@router.get("", include_in_schema=False)
 def list_teams():
     return {
         "success": True,
@@ -81,7 +136,7 @@ def list_teams():
 
 @router.post("/assign")
 def assign_team(data: Assignment):
-    incident = find_incident(data.incident_id)
+    incident = find_incident(data.incident_id.strip())
     team = FIELD_TEAMS.get(data.field_team_code.strip().upper())
 
     if not team:
@@ -99,19 +154,13 @@ def assign_team(data: Assignment):
     ).strip().upper()
 
     if not incident_department_code:
-        category = str(incident.get("category", "")).strip().lower()
+        category = incident.get("category", "")
 
-        category_codes = {
-            "road": "ROAD",
-            "streetlight": "ELEC",
-            "waste": "WASTE",
-            "drainage": "DRAIN",
-            "water": "WATER",
-            "public-transport": "TRANSIT",
-            "ev-charging": "EV",
-        }
+        if isinstance(category, dict):
+            category = category.get("category", "")
 
-        incident_department_code = category_codes.get(category, "GENERAL")
+        category = str(category).strip().lower()
+        incident_department_code = CATEGORY_CODES.get(category, "GENERAL")
 
     if incident_department_code != team["department_code"]:
         raise HTTPException(
@@ -122,6 +171,14 @@ def assign_team(data: Assignment):
                 "team_department_code": team["department_code"],
                 "hint": "Create a correctly routed report or choose a team for its department.",
             },
+        )
+
+    # A finished job must go through the citizen-dispute review
+    # (Reopen) before it can be given to a team again.
+    if str(incident.get("work_status", "")).lower() == "completed":
+        raise HTTPException(
+            status_code=409,
+            detail="This incident is already completed and cannot be reassigned.",
         )
 
     incident.update({
@@ -143,6 +200,8 @@ def assign_team(data: Assignment):
         "timestamp": now(),
     })
 
+    save_incident(incident)
+
     return {
         "success": True,
         "message": "Field team assigned successfully.",
@@ -157,11 +216,9 @@ def team_dashboard(team_code: str):
     if not team:
         raise HTTPException(status_code=404, detail="Field team not found.")
 
-    jobs = [
-        report
-        for report in reports_db
-        if report.get("field_team_code") == team["code"]
-    ]
+    jobs = list(
+        reports_col.find({"field_team_code": team["code"]}, NO_ID).sort("created_at", 1)
+    )
 
     return {
         "success": True,
@@ -180,6 +237,9 @@ def team_dashboard(team_code: str):
             "completed_jobs": sum(
                 job.get("work_status") == "Completed" for job in jobs
             ),
+            "reopened_jobs": sum(
+                job.get("work_status") == "Reopened" for job in jobs
+            ),
         },
         "jobs": jobs,
     }
@@ -195,13 +255,10 @@ def update_job(incident_id: str, data: WorkUpdate):
             detail="Assign a field team before updating work status.",
         )
 
-    allowed_statuses = {
-        "accepted": "Accepted",
-        "in progress": "In Progress",
-        "completed": "Completed",
-    }
-
-    status = allowed_statuses.get(data.status.strip().lower())
+    requested = (
+        data.status.strip().lower().replace("_", " ").replace("-", " ")
+    )
+    status = STATUS_ALIASES.get(requested)
 
     if not status:
         raise HTTPException(
@@ -209,11 +266,28 @@ def update_job(incident_id: str, data: WorkUpdate):
             detail="Status must be Accepted, In Progress, or Completed.",
         )
 
+    if str(incident.get("work_status", "")).lower() == "completed":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This job is already completed. A citizen dispute must be "
+                "reopened by the department before more work can be logged."
+            ),
+        )
+
+    try:
+        requested_progress = int(round(float(data.progress or 0)))
+    except (TypeError, ValueError):
+        requested_progress = 0
+
+    requested_progress = max(0, min(100, requested_progress))
+    note = (data.note or "").strip()[:1000]
+
     if status == "Accepted":
         progress = 0
         incident["accepted_at"] = now()
     elif status == "In Progress":
-        progress = min(data.progress, 99)
+        progress = min(requested_progress, 99)
         incident["started_at"] = incident.get("started_at") or now()
     else:
         progress = 100
@@ -235,9 +309,11 @@ def update_job(incident_id: str, data: WorkUpdate):
     incident.setdefault("work_updates", []).append({
         "status": status,
         "progress": progress,
-        "note": data.note,
+        "note": note or f"Field team updated job to {status}.",
         "timestamp": now(),
     })
+
+    save_incident(incident)
 
     return {
         "success": True,

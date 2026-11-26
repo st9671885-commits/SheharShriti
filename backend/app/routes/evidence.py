@@ -8,7 +8,13 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from app.routes.reports import reports_db
+from app.database import (
+    NO_ID,
+    evidence_col,
+    get_incident,
+    insert_doc,
+    save_incident,
+)
 
 router = APIRouter(
     prefix="/api/evidence",
@@ -29,17 +35,15 @@ ALLOWED_EXTENSIONS = {
     ".mp4",
 }
 
-evidence_db = []
-
-
 def now():
     return datetime.now(timezone.utc).isoformat()
 
 
 def find_incident(incident_id: str):
-    for incident in reports_db:
-        if incident.get("incident_id") == incident_id:
-            return incident
+    incident = get_incident(incident_id)
+
+    if incident is not None:
+        return incident
 
     raise HTTPException(
         status_code=404,
@@ -48,10 +52,9 @@ def find_incident(incident_id: str):
 
 
 def get_incident_evidence(incident_id: str):
-    return [
-        item for item in evidence_db
-        if item["incident_id"] == incident_id
-    ]
+    return list(
+        evidence_col.find({"incident_id": incident_id}, NO_ID).sort("uploaded_at", 1)
+    )
 
 
 class VerificationRequest(BaseModel):
@@ -145,10 +148,11 @@ async def upload_evidence(
         "reviewed_at": None,
     }
 
-    evidence_db.append(record)
+    insert_doc(evidence_col, record)
 
     incident.setdefault("evidence_ids", []).append(evidence_id)
     incident["verification_status"] = "Pending Review"
+    save_incident(incident)
 
     return {
         "success": True,
@@ -215,13 +219,9 @@ def verify_evidence(
 ):
     incident = find_incident(incident_id)
 
-    record = next(
-        (
-            item for item in evidence_db
-            if item["incident_id"] == incident_id
-            and item["evidence_id"] == evidence_id
-        ),
-        None,
+    record = evidence_col.find_one(
+        {"incident_id": incident_id, "evidence_id": evidence_id},
+        NO_ID,
     )
 
     if record is None:
@@ -245,6 +245,8 @@ def verify_evidence(
     record["review_note"] = data.note.strip()
     record["reviewed_at"] = now()
 
+    evidence_col.replace_one({"evidence_id": evidence_id}, record)
+
     incident_records = get_incident_evidence(incident_id)
 
     if any(
@@ -261,6 +263,7 @@ def verify_evidence(
         overall_status = "Pending Review"
 
     incident["verification_status"] = overall_status
+    save_incident(incident)
 
     return {
         "success": True,

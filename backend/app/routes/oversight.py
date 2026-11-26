@@ -4,18 +4,22 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from app.routes.reports import reports_db
-from app.routes.evidence import evidence_db
-from app.routes.feedback import feedback_db
+from app.database import (
+    NO_ID,
+    evidence_col,
+    feedback_col,
+    get_all_incidents,
+    get_incident,
+    insert_doc,
+    next_sequence,
+    oversight_col,
+    save_incident,
+)
 
 router = APIRouter(
     prefix="/api/oversight",
     tags=["Central Governance & Oversight"],
 )
-
-# Prototype-only storage. Actions are not retained after a restart.
-oversight_actions = []
-
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -43,17 +47,15 @@ def department_of(incident):
 
 
 def incident_evidence(incident_id):
-    return [
-        item for item in evidence_db
-        if item.get("incident_id") == incident_id
-    ]
+    return list(
+        evidence_col.find({"incident_id": incident_id}, NO_ID).sort("uploaded_at", 1)
+    )
 
 
 def incident_feedback(incident_id):
-    return [
-        item for item in feedback_db
-        if item.get("incident_id") == incident_id
-    ]
+    return list(
+        feedback_col.find({"incident_id": incident_id}, NO_ID).sort("created_at", 1)
+    )
 
 
 def incident_alerts(incident):
@@ -131,7 +133,7 @@ class OversightActionRequest(BaseModel):
 def oversight_dashboard():
     summaries = [
         incident_summary(incident)
-        for incident in reports_db
+        for incident in get_all_incidents()
     ]
 
     department_counts = {}
@@ -191,7 +193,7 @@ def list_oversight_incidents(
 ):
     results = [
         incident_summary(incident)
-        for incident in reports_db
+        for incident in get_all_incidents()
     ]
 
     if status:
@@ -222,13 +224,7 @@ def list_oversight_incidents(
 
 @router.get("/incidents/{incident_id}")
 def oversight_incident_detail(incident_id: str):
-    incident = next(
-        (
-            item for item in reports_db
-            if incident_id_of(item) == incident_id
-        ),
-        None,
-    )
+    incident = get_incident(incident_id)
 
     if incident is None:
         raise HTTPException(
@@ -242,10 +238,9 @@ def oversight_incident_detail(incident_id: str):
         "work_updates": incident.get("work_updates", []),
         "evidence": incident_evidence(incident_id),
         "feedback": incident_feedback(incident_id),
-        "oversight_actions": [
-            item for item in oversight_actions
-            if item["incident_id"] == incident_id
-        ],
+        "oversight_actions": list(
+            oversight_col.find({"incident_id": incident_id}, NO_ID).sort("created_at", 1)
+        ),
     }
 
 
@@ -254,13 +249,7 @@ def create_oversight_action(
     incident_id: str,
     data: OversightActionRequest,
 ):
-    incident = next(
-        (
-            item for item in reports_db
-            if incident_id_of(item) == incident_id
-        ),
-        None,
-    )
+    incident = get_incident(incident_id)
 
     if incident is None:
         raise HTTPException(
@@ -295,7 +284,7 @@ def create_oversight_action(
         )
 
     action = {
-        "action_id": f"OVS-{len(oversight_actions) + 1:06d}",
+        "action_id": f"OVS-{next_sequence('oversight'):06d}",
         "incident_id": incident_id,
         "action_type": action_type,
         "actor": data.actor.strip(),
@@ -304,7 +293,7 @@ def create_oversight_action(
         "status": "Recorded",
     }
 
-    oversight_actions.append(action)
+    insert_doc(oversight_col, action)
 
     incident.setdefault("work_updates", []).append({
         "status": f"Oversight Action: {action_type}",
@@ -312,6 +301,8 @@ def create_oversight_action(
         "note": data.note.strip(),
         "timestamp": action["created_at"],
     })
+
+    save_incident(incident)
 
     return {
         "success": True,
